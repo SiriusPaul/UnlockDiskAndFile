@@ -120,13 +120,15 @@ def _get_object_name(handle: wintypes.HANDLE) -> Optional[str]:
     return oni.Name.Buffer[: oni.Name.Length // 2]
 
 
-def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int], None]] = None, stop_flag: Optional[Callable[[], bool]] = None, max_handles: int | None = None) -> List[Dict]:
-    """深度扫描：系统句柄枚举，定位匹配指定盘符(通过设备路径前缀)的文件对象。返回 [{pid, sample, appName, exe, source}]"""
+def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, int], None]] = None, stop_flag: Optional[Callable[[], bool]] = None, max_handles: int | None = None) -> tuple[List[Dict], Dict]:
+    """深度扫描：枚举系统句柄并匹配指定盘符。
+    返回 (items, stats)
+    stats 包含: total_iterated, matched, open_process_fail, duplicate_fail, name_query_fail, prefix_mismatch, canceled
+    """
     enable_debug_privilege()
     device_prefix = _device_prefix_for_drive(drive_root)
     if not device_prefix:
-        return []
-    # Normalize trailing backslash
+        return ([], {"total_iterated": 0, "matched": 0, "open_process_fail": 0, "duplicate_fail": 0, "name_query_fail": 0, "prefix_mismatch": 0, "canceled": False})
     if not device_prefix.endswith('\\'):
         device_prefix += '\\'
 
@@ -138,25 +140,22 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int], 
         if status == STATUS_INFO_LENGTH_MISMATCH:
             size = max(size * 2, needed.value + 0x1000)
             if size > 64 * 1024 * 1024:
-                return []
+                return ([], {"total_iterated": 0, "matched": 0, "open_process_fail": 0, "duplicate_fail": 0, "name_query_fail": 0, "prefix_mismatch": 0, "canceled": True})
             continue
         if status != 0:
-            return []
+            return ([], {"total_iterated": 0, "matched": 0, "open_process_fail": 0, "duplicate_fail": 0, "name_query_fail": 0, "prefix_mismatch": 0, "canceled": False})
         break
 
-    # Interpret buffer
-    # We manually read number of handles (ULONG_PTR) then skip reserved pointer
-    # Use ctypes.c_size_t for portability
     class HEADER(ctypes.Structure):
         _fields_ = [("NumberOfHandles", ctypes.c_size_t), ("Reserved", ctypes.c_size_t)]
     header = HEADER.from_buffer_copy(buf)
     count = header.NumberOfHandles
-    # The entries start after two pointers
     entry_type = SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX
     entry_size = ctypes.sizeof(entry_type)
     entries_start = ctypes.addressof(buf) + ctypes.sizeof(HEADER)
 
     results: Dict[int, Dict] = {}
+    stats = {"total_iterated": 0, "matched": 0, "open_process_fail": 0, "duplicate_fail": 0, "name_query_fail": 0, "prefix_mismatch": 0, "canceled": False}
 
     def should_stop() -> bool:
         return stop_flag() if stop_flag else False
@@ -164,9 +163,11 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int], 
     for idx in range(count):
         if max_handles and idx >= max_handles:
             break
+        stats["total_iterated"] += 1
         if idx % 1024 == 0 and progress:
-            progress(idx, count)
+            progress(idx, count, stats["matched"])
         if should_stop():
+            stats["canceled"] = True
             break
         entry_ptr = entries_start + idx * entry_size
         entry = entry_type.from_address(entry_ptr)
@@ -177,18 +178,22 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int], 
         # Open process
         hProcess = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not hProcess:
+            stats["open_process_fail"] += 1
             continue
         try:
             dup_handle = wintypes.HANDLE()
             status = NtDuplicateObject(hProcess, wintypes.HANDLE(int(entry.HandleValue)), kernel32.GetCurrentProcess(), ctypes.byref(dup_handle), 0, 0, DUPLICATE_SAME_ACCESS)
             if status != 0:
+                stats["duplicate_fail"] += 1
                 continue
             try:
                 name = _get_object_name(dup_handle)
                 if not name:
+                    stats["name_query_fail"] += 1
                     continue
                 # Match device prefix
                 if not name.startswith(device_prefix):
+                    stats["prefix_mismatch"] += 1
                     continue
                 # Convert to drive path
                 rel = name[len(device_prefix):]
@@ -203,6 +208,7 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int], 
                         app_name = ""
                         exe = ""
                     results[pid] = {"pid": pid, "appName": app_name, "exe": exe, "sample": sample_path, "source": "handle"}
+                    stats["matched"] += 1
             finally:
                 if dup_handle:
                     CloseHandle(dup_handle)
@@ -211,14 +217,14 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int], 
 
     # Progress complete
     if progress:
-        progress(count, count)
-    return list(results.values())
+        progress(stats["total_iterated"], count, stats["matched"])
+    return (list(results.values()), stats)
 
 
 # Convenience wrapper for merging with quick scan
 
-def deep_scan_merge(drive_root: str, quick_items: List[Dict], progress: Optional[Callable[[int, int], None]] = None, stop_flag: Optional[Callable[[], bool]] = None, max_handles: int | None = None) -> List[Dict]:
-    handle_items = scan_drive_handles(drive_root, progress=progress, stop_flag=stop_flag, max_handles=max_handles)
+def deep_scan_merge(drive_root: str, quick_items: List[Dict], progress: Optional[Callable[[int, int, int], None]] = None, stop_flag: Optional[Callable[[], bool]] = None, max_handles: int | None = None) -> tuple[List[Dict], Dict]:
+    handle_items, stats = scan_drive_handles(drive_root, progress=progress, stop_flag=stop_flag, max_handles=max_handles)
     by_pid: Dict[int, Dict] = {}
     for item in quick_items:
         cp = dict(item)
@@ -233,4 +239,4 @@ def deep_scan_merge(drive_root: str, quick_items: List[Dict], progress: Optional
             existing['source'] = existing.get('source', '') + ('+handle' if 'handle' not in existing.get('source', '') else '')
         else:
             by_pid[h['pid']] = h
-    return list(by_pid.values())
+    return (list(by_pid.values()), stats)
