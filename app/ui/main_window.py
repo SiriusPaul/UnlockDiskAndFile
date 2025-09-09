@@ -33,13 +33,14 @@ class ScanThread(QThread):
 class DeepScanThread(QThread):
     finished = Signal(list)
     failed = Signal(str)
-    progress = Signal(int, int)  # current, total
+    progress = Signal(int, int)  # current, total (保持双参数，对第三个 matched 忽略)
 
     def __init__(self, drive_root: str, max_handles: int | None = None):
         super().__init__()
         self.drive_root = drive_root
         self._stop = False
         self._max_handles = max_handles
+        self.stats: dict | None = None  # 保存统计信息
 
     def stop(self):
         self._stop = True
@@ -47,13 +48,19 @@ class DeepScanThread(QThread):
     def run(self):
         try:
             quick = scan_drive_root(self.drive_root)
-            def prog(cur, total):
+            def prog(cur, total, matched):  # 适配 3 参数，忽略 matched
                 self.progress.emit(cur, total)
             def stop_flag():
                 return self._stop
-            merged = deep_scan_merge(self.drive_root, quick, progress=prog, stop_flag=stop_flag, max_handles=self._max_handles)
-            if self._stop:
-                return
+            merged, stats = deep_scan_merge(
+                self.drive_root,
+                quick,
+                progress=prog,
+                stop_flag=stop_flag,
+                max_handles=self._max_handles
+            )
+            self.stats = stats
+            # 无论是否取消都 emit，便于主线程恢复 UI
             self.finished.emit(merged)
         except Exception as e:
             self.failed.emit(str(e))
@@ -82,7 +89,7 @@ class MainWindow(QWidget):
         drive_row.addWidget(self.btn_refresh_drives)
         self.btn_scan_drive = QPushButton("扫描盘符占用")
         drive_row.addWidget(self.btn_scan_drive)
-        self.btn_deep_scan = QPushButton("深度扫描(句柄)")
+        self.btn_deep_scan = QPushButton("深度扫描(句��)")  # 确保无乱码
         drive_row.addWidget(self.btn_deep_scan)
         root_layout.addLayout(drive_row)
 
@@ -106,7 +113,7 @@ class MainWindow(QWidget):
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         root_layout.addWidget(self.table, 1)
 
-        # Status (先创建，不直接加入 root_layout，后面统一放入包含取消按钮的行)
+        # Status (先创建，不直接加入 root_layout，后面统一放入包含���消按钮的行)
         self.status_label = QLabel()
 
         # Top buttons
@@ -294,20 +301,33 @@ class MainWindow(QWidget):
             self.status_label.setText(f"深度扫描: {cur}/{total}")
 
     def _on_deep_ok(self, rows):
-        self.show_results(rows)
-        self.status_label.setText(f"深度扫描完成 (限制 {self._max_handles_limit if self._max_handles_limit else '无限制'} 句柄)")
+        stats = getattr(self._deep_thread, 'stats', None)
+        canceled = bool(stats and stats.get('canceled'))
+        # 若已取消，避免刷新大表造成“卡住”体验，仅展示已有匹配数量���要
+        if not canceled:
+            self.show_results(rows)
+        if stats:
+            base = f"深度扫描{'已取消' if canceled else '完成'} (限制 {self._max_handles_limit if self._max_handles_limit else '无限制'} 句柄)"
+            extra = f" | 匹配 {stats.get('matched',0)} / 迭代 {stats.get('total_iterated',0)}"
+            self.status_label.setText(base + extra)
+        else:
+            self.status_label.setText(f"深度扫描完成 (限制 {self._max_handles_limit if self._max_handles_limit else '无限制'} 句柄)")
 
     def _on_deep_err(self, msg: str):
         QMessageBox.critical(self, "错误", f"深度扫描失败: {msg}")
 
     def _after_deep_done(self):
-        self.set_busy(False, "")
+        # 不改写现有文本（保留完成/取消摘要）
+        self.set_busy(False, None)
         self.btn_cancel.setVisible(False)
 
     def on_cancel_scan(self):
         if self._deep_thread and self._deep_thread.isRunning():
             self._deep_thread.stop()
-            self.status_label.setText("取消中…")
+            # 立即释放 UI
+            self.set_busy(False, None)
+            self.btn_cancel.setVisible(False)
+            self.status_label.setText("已请求取消，正在收尾…")
         if self._scan_thread and self._scan_thread.isRunning():
             QMessageBox.information(self, "提示", "快速扫描无法即时取消，将尽快结束。")
 
