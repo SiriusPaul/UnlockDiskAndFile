@@ -5,12 +5,14 @@ from PySide6.QtWidgets import (
     QMessageBox, QMenu, QCheckBox
 )
 from PySide6.QtCore import Qt, QThread, Signal, QPoint
+from PySide6.QtGui import QGuiApplication
 
 from app.core.drives import get_preferred_removable_and_fixed
 from app.core.rm_check import scan_paths, scan_drive_root
 from app.core.processes import terminate_process, open_process_location
 from app.ui.settings_dialog import SettingsDialog
 from app.core.handle_scan import deep_scan_merge  # 深度扫描合并
+from app.core.config import load_config, save_config
 
 
 class ScanThread(QThread):
@@ -70,11 +72,16 @@ class MainWindow(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("占用检测助手 - 快速扫描")
-        self.resize(900, 560)
+        self.resize(1000, 600)
+
+        # 配置与状态
+        self._config = load_config()
+        self._max_handles_limit = int(self._config.get("max_handles", 200000))
+        self._whitelist = {str(x).lower() for x in (self._config.get("whitelist") or [])}
+        self._all_rows: list[dict] = []  # 原始结果
 
         self._scan_thread: ScanThread | None = None
         self._deep_thread: DeepScanThread | None = None
-        self._max_handles_limit = 200000  # 默认最大句柄扫描数
 
         root_layout = QVBoxLayout(self)
 
@@ -89,7 +96,7 @@ class MainWindow(QWidget):
         drive_row.addWidget(self.btn_refresh_drives)
         self.btn_scan_drive = QPushButton("扫描盘符占用")
         drive_row.addWidget(self.btn_scan_drive)
-        self.btn_deep_scan = QPushButton("深度扫描(句��)")  # 确保无乱码
+        self.btn_deep_scan = QPushButton("深度扫描(句柄)")
         drive_row.addWidget(self.btn_deep_scan)
         root_layout.addLayout(drive_row)
 
@@ -106,6 +113,16 @@ class MainWindow(QWidget):
         path_row.addWidget(self.btn_scan_path)
         root_layout.addLayout(path_row)
 
+        # 过滤与白名单
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("过滤:"))
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("输入关键字，支持进程名、PID、路径等")
+        filter_row.addWidget(self.filter_edit, 1)
+        self.chk_hide_whitelist = QCheckBox("隐藏白名单")
+        filter_row.addWidget(self.chk_hide_whitelist)
+        root_layout.addLayout(filter_row)
+
         # Table
         self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(["PID", "名称", "可执行路径", "类型", "服务名", "示例对象", "来源"])
@@ -113,8 +130,10 @@ class MainWindow(QWidget):
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         root_layout.addWidget(self.table, 1)
 
-        # Status (先创建，不直接加入 root_layout，后面统一放入包含���消按钮的行)
+        # Status（进度与详情）
         self.status_label = QLabel()
+        self.stats_detail = QLabel()
+        self.stats_detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
 
         # Top buttons
         top_buttons = QHBoxLayout()
@@ -132,6 +151,10 @@ class MainWindow(QWidget):
         cancel_row.addWidget(self.status_label, 1)
         cancel_row.addWidget(self.btn_cancel)
         self.layout().addLayout(cancel_row)
+        # Stats row
+        stats_row = QHBoxLayout()
+        stats_row.addWidget(self.stats_detail, 1)
+        self.layout().addLayout(stats_row)
 
         # Bind events
         self.btn_refresh_drives.clicked.connect(self.load_drives)
@@ -142,15 +165,18 @@ class MainWindow(QWidget):
         self.table.customContextMenuRequested.connect(self.on_table_menu)
         self.chk_all_types.stateChanged.connect(self.load_drives)
         self.btn_deep_scan.clicked.connect(self.on_deep_scan)
+        self.filter_edit.textChanged.connect(self.on_filter_changed)
+        self.chk_hide_whitelist.stateChanged.connect(self.on_filter_changed)
 
         # Initial data
         self.load_drives()
 
     # UI helpers
     def set_busy(self, busy: bool, text: str = ""):
-        for w in [self.btn_refresh_drives, self.btn_scan_drive, self.btn_browse_file, self.btn_browse_dir, self.btn_scan_path, self.drive_combo, self.path_edit]:
+        for w in [self.btn_refresh_drives, self.btn_scan_drive, self.btn_browse_file, self.btn_browse_dir, self.btn_scan_path, self.drive_combo, self.path_edit, self.filter_edit, self.chk_hide_whitelist]:
             w.setDisabled(busy)
-        self.status_label.setText(text)
+        if text is not None:
+            self.status_label.setText(text)
 
     def load_drives(self):
         from app.core.drives import get_preferred_removable_and_fixed, get_drives_info
@@ -172,15 +198,47 @@ class MainWindow(QWidget):
         if self.drive_combo.count() == 0:
             self.drive_combo.addItem("未发现磁盘", None)
 
-    def show_results(self, rows):
+    def is_whitelisted(self, row: dict) -> bool:
+        name = (row.get("appName") or "").lower()
+        exe = (row.get("exe") or "").lower()
+        base = exe.split("\\")[-1] if exe else ""
+        return (name in self._whitelist) or (base in self._whitelist)
+
+    def refresh_filtered(self):
+        rows = self._all_rows or []
+        q = (self.filter_edit.text() or "").strip().lower()
+        terms = [t for t in q.split() if t]
+        hide_wl = self.chk_hide_whitelist.isChecked()
+        filtered = []
+        for item in rows:
+            if hide_wl and self.is_whitelisted(item):
+                continue
+            if terms:
+                blob = " \t ".join([
+                    str(item.get("pid", "")),
+                    item.get("appName", "") or "",
+                    item.get("exe", "") or "",
+                    item.get("appType", "") or "",
+                    item.get("serviceName", "") or "",
+                    item.get("sample", "") or "",
+                    item.get("source", "") or "",
+                ]).lower()
+                ok = True
+                for t in terms:
+                    if t not in blob:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+            filtered.append(item)
+        # 展示
         self.table.setRowCount(0)
-        if not rows:
-            QMessageBox.information(self, "结果", "未检测到占用进程。")
+        if not filtered:
             return
-        self.table.setRowCount(len(rows))
-        for r, item in enumerate(rows):
+        self.table.setRowCount(len(filtered))
+        for r, item in enumerate(filtered):
             pid = str(item.get("pid", ""))
-            name = item.get("appName", "")  # 修复多余括号
+            name = item.get("appName", "")
             exe = item.get("exe", "")
             app_type = item.get("appType", "")
             svc = item.get("serviceName", "")
@@ -195,6 +253,11 @@ class MainWindow(QWidget):
             self.table.setItem(r, 6, QTableWidgetItem(source))
         self.table.resizeColumnsToContents()
 
+    def show_results(self, rows):
+        # 存储原始结果并按过滤条件显示
+        self._all_rows = rows or []
+        self.refresh_filtered()
+
     # Context menu
     def on_table_menu(self, pos: QPoint):
         row = self.table.currentRow()
@@ -208,6 +271,13 @@ class MainWindow(QWidget):
             return
         pid = int(pid_text)
 
+        # 找到该行对应的原始记录（用于白名单检查和确认提示）
+        rec: dict | None = None
+        for item in (self._all_rows or []):
+            if int(item.get("pid", -1)) == pid:
+                rec = item
+                break
+
         menu = QMenu(self)
         act_kill = menu.addAction("结束进程")
         act_open = menu.addAction("打开进程所在位置")
@@ -216,7 +286,7 @@ class MainWindow(QWidget):
         if not action:
             return
         if action == act_copy:
-            self.table.clipboard().setText(str(pid))
+            QGuiApplication.clipboard().setText(str(pid))
             return
         if action == act_open:
             ok, msg = open_process_location(pid)
@@ -224,6 +294,16 @@ class MainWindow(QWidget):
                 QMessageBox.warning(self, "操作结果", msg)
             return
         if action == act_kill:
+            name = rec.get("appName", "") if rec else ""
+            exe = rec.get("exe", "") if rec else ""
+            is_wl = self.is_whitelisted(rec) if rec else False
+            title = "确认结束进程"
+            text = f"确定要结束该进程吗？\nPID: {pid}\n名称: {name}\n路径: {exe}"
+            if is_wl:
+                text = "该进程在白名单中！建议不要结束。\n\n" + text
+            ret = QMessageBox.question(self, title, text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ret != QMessageBox.Yes:
+                return
             ok, msg = terminate_process(pid)
             QMessageBox.information(self, "操作结果", msg if ok else f"失败：{msg}")
 
@@ -258,6 +338,7 @@ class MainWindow(QWidget):
             QMessageBox.information(self, "提示", "扫描正在进行，请稍候…")
             return
         self.set_busy(True, "扫描中…")
+        self.stats_detail.setText("")
         self._scan_thread = ScanThread(target, *args)
         self._scan_thread.finished.connect(self._on_scan_ok)
         self._scan_thread.failed.connect(self._on_scan_err)
@@ -284,6 +365,7 @@ class MainWindow(QWidget):
             return
         root = data.get('root')
         self.status_label.setText("深度扫描初始化…")
+        self.stats_detail.setText("")
         self.set_busy(True, "")
         self.btn_cancel.setVisible(True)
         self._deep_thread = DeepScanThread(root, max_handles=self._max_handles_limit if self._max_handles_limit else None)
@@ -303,15 +385,26 @@ class MainWindow(QWidget):
     def _on_deep_ok(self, rows):
         stats = getattr(self._deep_thread, 'stats', None)
         canceled = bool(stats and stats.get('canceled'))
-        # 若已取消，避免刷新大表造成“卡住”体验，仅展示已有匹配数量���要
+        # 若已取消，避免刷新大表造成“卡住”体验，仅展示已有匹配数量摘要
         if not canceled:
             self.show_results(rows)
         if stats:
             base = f"深度扫描{'已取消' if canceled else '完成'} (限制 {self._max_handles_limit if self._max_handles_limit else '无限制'} 句柄)"
             extra = f" | 匹配 {stats.get('matched',0)} / 迭代 {stats.get('total_iterated',0)}"
             self.status_label.setText(base + extra)
+            # 详细统计
+            detail = (
+                f"open_process_fail={stats.get('open_process_fail',0)}  "
+                f"duplicate_fail={stats.get('duplicate_fail',0)}  "
+                f"name_query_fail={stats.get('name_query_fail',0)}  "
+                f"prefix_mismatch={stats.get('prefix_mismatch',0)}  "
+                f"mode={stats.get('mode','')}  "
+                f"fatal_error={stats.get('fatal_error','') or 'None'}"
+            )
+            self.stats_detail.setText(detail)
         else:
             self.status_label.setText(f"深度扫描完成 (限制 {self._max_handles_limit if self._max_handles_limit else '无限制'} 句柄)")
+            self.stats_detail.setText("")
 
     def _on_deep_err(self, msg: str):
         QMessageBox.critical(self, "错误", f"深度扫描失败: {msg}")
@@ -332,7 +425,21 @@ class MainWindow(QWidget):
             QMessageBox.information(self, "提示", "快速扫描无法即时取消，将尽快结束。")
 
     def on_open_settings(self):
-        dlg = SettingsDialog(self, max_handles=self._max_handles_limit)
+        dlg = SettingsDialog(self, max_handles=self._max_handles_limit, whitelist=sorted(self._whitelist))
         if dlg.exec() == SettingsDialog.Accepted:
             self._max_handles_limit = dlg.max_handles()
-            self.status_label.setText(f"已更新最大句柄限制: {self._max_handles_limit if self._max_handles_limit else '不限制'}")
+            # 更新白名单
+            wl = [w.strip() for w in dlg.whitelist() if w and w.strip()]
+            self._whitelist = {w.lower() for w in wl}
+            # 保存配置
+            cfg = dict(self._config)
+            cfg["max_handles"] = int(self._max_handles_limit)
+            cfg["whitelist"] = sorted(self._whitelist)
+            save_config(cfg)
+            self._config = cfg
+            # 刷新过滤
+            self.refresh_filtered()
+            self.status_label.setText(f"设置已更新。最大句柄限制: {self._max_handles_limit if self._max_handles_limit else '不限制'}  | 白名单数量: {len(self._whitelist)}")
+
+    def on_filter_changed(self, *_):
+        self.refresh_filtered()
