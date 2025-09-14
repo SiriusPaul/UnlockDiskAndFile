@@ -75,12 +75,29 @@ RmEndSession.argtypes = [wintypes.DWORD]
 RmEndSession.restype = wintypes.DWORD
 
 
+# 加入错误消息格式化工具
+kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+FormatMessageW = kernel32.FormatMessageW
+FormatMessageW.argtypes = [wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.LPWSTR, wintypes.DWORD, wintypes.LPVOID]
+FORMAT_MESSAGE_FROM_SYSTEM = 0x00001000
+
+
 def _get_proc_extra(pid: int) -> Dict[str, str]:
     try:
         p = psutil.Process(pid)
         return {"name": p.name() or "", "exe": p.exe() or ""}
     except Exception:
         return {"name": "", "exe": ""}
+
+
+def _format_err(code: int) -> str:
+    if code == 0:
+        return 'SUCCESS'
+    buf = ctypes.create_unicode_buffer(1024)
+    n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM, None, code, 0, buf, len(buf), None)
+    if n:
+        return buf.value.strip()
+    return f'Unknown error {code}'
 
 
 def scan_paths(paths: List[str]) -> List[Dict[str, str]]:
@@ -93,7 +110,7 @@ def scan_paths(paths: List[str]) -> List[Dict[str, str]]:
 
     err = RmStartSession(ctypes.byref(session), 0, key_buf)
     if err != 0:
-        return []
+        raise RuntimeError(f"RmStartSession 失败: code={err} msg={_format_err(err)}")
 
     try:
         arr = (ctypes.c_wchar_p * len(paths))()
@@ -101,20 +118,22 @@ def scan_paths(paths: List[str]) -> List[Dict[str, str]]:
             arr[i] = p
         err = RmRegisterResources(session, len(paths), ctypes.cast(arr, ctypes.POINTER(ctypes.c_wchar_p)), 0, None, 0, None)
         if err != 0:
-            return []
+            raise RuntimeError(f"RmRegisterResources 失败: code={err} msg={_format_err(err)}")
 
         n_needed = wintypes.UINT(0)
         n_returned = wintypes.UINT(0)
         reasons = wintypes.DWORD(0)
 
         err = RmGetList(session, ctypes.byref(n_needed), ctypes.byref(n_returned), None, ctypes.byref(reasons))
-        if err == 234:  # ERROR_MORE_DATA
+        if err == 234:  # ERROR_MORE_DATA -> 有数据
             count = n_needed.value
+            if count <= 0:
+                return []
             infos = (RM_PROCESS_INFO * count)()
             n_returned = wintypes.UINT(count)
             err = RmGetList(session, ctypes.byref(n_needed), ctypes.byref(n_returned), infos, ctypes.byref(reasons))
             if err != 0:
-                return []
+                raise RuntimeError(f"RmGetList(第二次) 失败: code={err} msg={_format_err(err)}")
             results = []
             for i in range(n_returned.value):
                 inf = infos[i]
@@ -137,9 +156,10 @@ def scan_paths(paths: List[str]) -> List[Dict[str, str]]:
                 uniq.append(r)
             return uniq
         elif err == 0:
+            # 没有任何占用
             return []
         else:
-            return []
+            raise RuntimeError(f"RmGetList 失败: code={err} msg={_format_err(err)}")
     finally:
         RmEndSession(session)
 
@@ -150,4 +170,3 @@ def scan_drive_root(drive_root: str) -> List[Dict[str, str]]:
     if len(drive_root) == 2 and drive_root.endswith(':'):
         drive_root = drive_root + "\\"
     return scan_paths([drive_root])
-

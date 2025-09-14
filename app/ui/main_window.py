@@ -2,7 +2,7 @@ from __future__ import annotations
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QLineEdit, QFileDialog, QTableWidget, QTableWidgetItem,
-    QMessageBox, QMenu, QCheckBox
+    QMessageBox, QMenu, QCheckBox, QDialog, QListWidget, QListWidgetItem, QDialogButtonBox
 )
 from PySide6.QtCore import Qt, QThread, Signal, QPoint
 from PySide6.QtGui import QGuiApplication
@@ -139,7 +139,10 @@ class MainWindow(QWidget):
         top_buttons = QHBoxLayout()
         self.btn_settings = QPushButton("设置")
         self.btn_settings.clicked.connect(self.on_open_settings)
+        self.btn_show_whitelist = QPushButton("白名单…")
+        self.btn_show_whitelist.clicked.connect(self.on_show_whitelist)
         top_buttons.addStretch(1)
+        top_buttons.addWidget(self.btn_show_whitelist)
         top_buttons.addWidget(self.btn_settings)
         root_layout.addLayout(top_buttons)
 
@@ -342,14 +345,21 @@ class MainWindow(QWidget):
         self._scan_thread = ScanThread(target, *args)
         self._scan_thread.finished.connect(self._on_scan_ok)
         self._scan_thread.failed.connect(self._on_scan_err)
-        self._scan_thread.finished.connect(lambda *_: self.set_busy(False, ""))
-        self._scan_thread.failed.connect(lambda *_: self.set_busy(False, ""))
+        # 结束后释放控件，但不覆盖状态文本
+        self._scan_thread.finished.connect(lambda *_: self.set_busy(False, None))
+        self._scan_thread.failed.connect(lambda *_: self.set_busy(False, None))
         self._scan_thread.start()
 
     def _on_scan_ok(self, rows):
+        count = len(rows or [])
         self.show_results(rows)
+        if count == 0:
+            self.status_label.setText("扫描完成：未检测到占用进程。")
+        else:
+            self.status_label.setText(f"扫描完成：发现 {count} 个相关进程。")
 
     def _on_scan_err(self, msg: str):
+        self.status_label.setText(f"扫描失败: {msg}")
         QMessageBox.critical(self, "错误", f"扫描失败: {msg}")
 
     def on_deep_scan(self):
@@ -428,18 +438,37 @@ class MainWindow(QWidget):
         dlg = SettingsDialog(self, max_handles=self._max_handles_limit, whitelist=sorted(self._whitelist))
         if dlg.exec() == SettingsDialog.Accepted:
             self._max_handles_limit = dlg.max_handles()
-            # 更新白名单
             wl = [w.strip() for w in dlg.whitelist() if w and w.strip()]
             self._whitelist = {w.lower() for w in wl}
-            # 保存配置
             cfg = dict(self._config)
             cfg["max_handles"] = int(self._max_handles_limit)
             cfg["whitelist"] = sorted(self._whitelist)
             save_config(cfg)
             self._config = cfg
-            # 刷新过滤
             self.refresh_filtered()
             self.status_label.setText(f"设置已更新。最大句柄限制: {self._max_handles_limit if self._max_handles_limit else '不限制'}  | 白名单数量: {len(self._whitelist)}")
+
+    def on_show_whitelist(self):
+        # 简单只读列表窗口
+        dlg = QDialog(self)
+        dlg.setWindowTitle("当前白名单")
+        v = QVBoxLayout(dlg)
+        lst = QListWidget()
+        wl = sorted(self._whitelist)
+        if not wl:
+            item = QListWidgetItem("(空)")
+            item.setFlags(item.flags() & ~Qt.ItemIsSelectable)
+            lst.addItem(item)
+        else:
+            for name in wl:
+                lst.addItem(QListWidgetItem(name))
+        v.addWidget(lst)
+        btns = QDialogButtonBox(QDialogButtonBox.Close)
+        btns.rejected.connect(dlg.reject)
+        btns.accepted.connect(dlg.accept)
+        v.addWidget(btns)
+        dlg.resize(300, 400)
+        dlg.exec()
 
     def on_filter_changed(self, *_):
         self.refresh_filtered()
