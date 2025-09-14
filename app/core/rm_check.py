@@ -3,6 +3,7 @@ import ctypes
 from ctypes import wintypes
 from typing import List, Dict
 import psutil
+import os, getpass
 
 # 常量
 RM_SESSION_KEY_LEN = 16
@@ -170,3 +171,137 @@ def scan_drive_root(drive_root: str) -> List[Dict[str, str]]:
     if len(drive_root) == 2 and drive_root.endswith(':'):
         drive_root = drive_root + "\\"
     return scan_paths([drive_root])
+
+
+# 增强：构建系统盘热点目录
+_DEF_HOT_DIRS = [
+    'Windows', 'Program Files', 'Program Files (x86)', 'Users', 'ProgramData'
+]
+
+
+def _build_hotspot_paths(drive_root: str, max_count: int = 32) -> list[str]:
+    paths: list[str] = []
+    root = drive_root.rstrip('\\') + '\\'
+    for rel in _DEF_HOT_DIRS:
+        p = os.path.join(root, rel)
+        if os.path.exists(p):
+            paths.append(p)
+    # 当前用户目录 & Public
+    try:
+        user = getpass.getuser()
+        udir = os.path.join(root, 'Users', user)
+        if os.path.exists(udir):
+            paths.append(udir)
+        pub = os.path.join(root, 'Users', 'Public')
+        if os.path.exists(pub):
+            paths.append(pub)
+    except Exception:
+        pass
+    # 去重 & 截断
+    uniq = []
+    seen = set()
+    for p in paths:
+        q = os.path.normpath(p)
+        if q not in seen:
+            seen.add(q)
+            uniq.append(q)
+    return uniq[:max_count]
+
+
+def _psutil_open_files_scan(prefix: str) -> list[dict]:
+    prefix_norm = os.path.normcase(prefix.rstrip('\\') + '\\')
+    rows: list[dict] = []
+    if not psutil:
+        return rows
+    for p in psutil.process_iter(['pid', 'name', 'exe']):
+        try:
+            flist = p.open_files()  # 可能需要管理员权限
+        except Exception:
+            continue
+        hit = False
+        for f in flist:
+            try:
+                fp = os.path.normcase(f.path)
+            except Exception:
+                continue
+            if fp.startswith(prefix_norm):
+                hit = True
+                break
+        if hit:
+            rows.append({
+                'pid': p.pid,
+                'appName': p.info.get('name') or '',
+                'exe': p.info.get('exe') or '',
+                'appType': 'open_files',
+                'serviceName': '',
+                'source': 'open_files'
+            })
+    # 去重
+    out = []
+    seen = set()
+    for r in rows:
+        if r['pid'] in seen:
+            continue
+        seen.add(r['pid'])
+        out.append(r)
+    return out
+
+
+def enhanced_drive_scan(drive_root: str) -> list[dict]:
+    """增强模式：
+    1. 根目录 RM 扫描
+    2. 热点目录集合 RM 扫描（合并资源）
+    3. psutil open_files() 过滤
+    返回去重合并结果，并增加 source 字段标识。
+    """
+    if not drive_root:
+        return []
+    root = drive_root
+    if len(root) == 2 and root.endswith(':'):
+        root += '\\'
+    all_rows: list[dict] = []
+
+    def _mark(rows, src):
+        for r in rows:
+            r.setdefault('source', src)
+        return rows
+
+    # 1 根目录
+    try:
+        base = scan_paths([root])
+        _mark(base, 'rm_root')
+        all_rows.extend(base)
+    except Exception:
+        pass
+
+    # 2 热点目录批量（合并注册一次，避免多次开销）
+    hot = _build_hotspot_paths(root)
+    if hot:
+        try:
+            hot_rows = scan_paths(hot)
+            _mark(hot_rows, 'rm_hotspots')
+            all_rows.extend(hot_rows)
+        except Exception:
+            pass
+
+    # 3 open_files
+    try:
+        of_rows = _psutil_open_files_scan(root)
+        all_rows.extend(of_rows)
+    except Exception:
+        pass
+
+    # 去重（按 pid）合并 source 汇总
+    merged: dict[int, dict] = {}
+    for r in all_rows:
+        pid = int(r.get('pid', -1))
+        if pid <= 0:
+            continue
+        if pid not in merged:
+            merged[pid] = dict(r)
+        else:
+            # 合并来源
+            old = merged[pid]
+            ss = set(filter(None, [old.get('source',''), r.get('source','')]))
+            old['source'] = '+'.join(sorted(ss))
+    return list(merged.values())

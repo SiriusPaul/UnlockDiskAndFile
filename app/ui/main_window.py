@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, QThread, Signal, QPoint
 from PySide6.QtGui import QGuiApplication
 
 from app.core.drives import get_preferred_removable_and_fixed
-from app.core.rm_check import scan_paths, scan_drive_root
+from app.core.rm_check import scan_paths, scan_drive_root, enhanced_drive_scan
 from app.core.processes import terminate_process, open_process_location
 from app.ui.settings_dialog import SettingsDialog
 from app.core.handle_scan import deep_scan_merge  # 深度扫描合并
@@ -92,6 +92,9 @@ class MainWindow(QWidget):
         drive_row.addWidget(self.drive_combo, 1)
         self.chk_all_types = QCheckBox("显示全部类型")
         drive_row.addWidget(self.chk_all_types)
+        self.chk_enhanced = QCheckBox("增强模式")
+        self.chk_enhanced.setToolTip("启用后：根目录 + 热点目录批量 + open_files() 组合，结果更丰富但稍慢")
+        drive_row.addWidget(self.chk_enhanced)
         self.btn_refresh_drives = QPushButton("刷新")
         drive_row.addWidget(self.btn_refresh_drives)
         self.btn_scan_drive = QPushButton("扫描盘符占用")
@@ -317,7 +320,10 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, "提示", "没有可扫描的盘符。")
             return
         root = data.get('root')
-        self.start_scan(scan_drive_root, root)
+        if self.chk_enhanced.isChecked():
+            self.start_scan(enhanced_drive_scan, root)
+        else:
+            self.start_scan(scan_drive_root, root)
 
     def on_browse_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择文件")
