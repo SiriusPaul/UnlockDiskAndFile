@@ -4,6 +4,7 @@ from ctypes import wintypes
 import psutil
 from typing import Callable, Dict, List, Optional, Tuple
 from .privileges import enable_debug_privilege
+import time
 
 # ========== NTDLL / Kernel32 基础 ==========
 ntdll = ctypes.WinDLL('ntdll', use_last_error=True)
@@ -154,11 +155,37 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, i
     if not device_prefix.endswith('\\'):
         device_prefix += '\\'
 
-    stats = {"total_iterated": 0, "matched": 0, "open_process_fail": 0, "duplicate_fail": 0, "name_query_fail": 0, "prefix_mismatch": 0, "canceled": False, "fatal_error": None, "mode": "extended"}
+    start_ts = time.time()
+    stats = {"total_iterated": 0, "matched": 0, "open_process_fail": 0, "duplicate_fail": 0, "name_query_fail": 0, "prefix_mismatch": 0, "canceled": False, "fatal_error": None, "mode": "extended", "duration_sec": 0.0, "last_pid": None, "proc_cache_size": 0, "proc_cache_hit": 0}
     results: Dict[int, Dict] = {}
+    proc_handle_cache: dict[int, wintypes.HANDLE] = {}
+    proc_fail_streak: dict[int, int] = {}  # 连续失败统计（Duplicate / name 查询失败）
+    FAIL_SKIP_THRESHOLD = 8  # 单进程连续失败句柄数阈值
+
+    def close_cache():
+        for h in proc_handle_cache.values():
+            try:
+                if h:
+                    CloseHandle(h)
+            except Exception:
+                pass
+        proc_handle_cache.clear()
 
     def should_stop() -> bool:
         return stop_flag() if stop_flag else False
+
+    def get_process_handle(pid: int):
+        h = proc_handle_cache.get(pid)
+        if h:
+            stats["proc_cache_hit"] += 1
+            return h
+        hProc = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if hProc:
+            proc_handle_cache[pid] = hProc
+            # 简单容量控制
+            if len(proc_handle_cache) > 1024:
+                close_cache()
+        return hProc
 
     # ----- 优先 Extended -----
     buf, size = _safe_nt_query_system(SystemExtendedHandleInformation)
@@ -185,47 +212,59 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, i
             except Exception:
                 break
             stats["total_iterated"] += 1
-            if (stats["total_iterated"] - 1) % 1024 == 0 and progress:
-                progress(stats["total_iterated"], count, stats["matched"])
+            if (stats["total_iterated"] - 1) % 256 == 0:
+                if progress:
+                    progress(stats["total_iterated"], count, stats["matched"])
+                # 让出时间片
+                ctypes.windll.kernel32.Sleep(0)
             pid = int(entry.UniqueProcessId & 0xFFFFFFFF)
+            stats["last_pid"] = pid
             if pid == 0:
                 continue
-            hProc = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            # 如果该进程已经持续失败过多，直接跳过剩余句柄
+            if proc_fail_streak.get(pid, 0) >= FAIL_SKIP_THRESHOLD:
+                continue
+            hProc = get_process_handle(pid)
             if not hProc:
                 stats["open_process_fail"] += 1
                 continue
+            dup = wintypes.HANDLE()
+            if not DuplicateHandle(hProc, wintypes.HANDLE(int(entry.HandleValue)), kernel32.GetCurrentProcess(), ctypes.byref(dup), 0, False, DUPLICATE_SAME_ACCESS):
+                stats["duplicate_fail"] += 1
+                proc_fail_streak[pid] = proc_fail_streak.get(pid, 0) + 1
+                continue
             try:
-                dup = wintypes.HANDLE()
-                if not DuplicateHandle(hProc, wintypes.HANDLE(int(entry.HandleValue)), kernel32.GetCurrentProcess(), ctypes.byref(dup), 0, False, DUPLICATE_SAME_ACCESS):
-                    stats["duplicate_fail"] += 1
+                name = _get_object_name(dup)
+                if not name:
+                    stats["name_query_fail"] += 1
+                    proc_fail_streak[pid] = proc_fail_streak.get(pid, 0) + 1
                     continue
-                try:
-                    name = _get_object_name(dup)
-                    if not name:
-                        stats["name_query_fail"] += 1
-                        continue
-                    if not name.startswith(device_prefix):
-                        stats["prefix_mismatch"] += 1
-                        continue
-                    rel = name[len(device_prefix):]
-                    sample = f"{drive_root[0].upper()}:\\{rel}" if rel else f"{drive_root[0].upper()}:\\"
-                    if pid not in results:
-                        try:
-                            p = psutil.Process(pid)
-                            app = p.name() or ""
-                            exe = p.exe() or ""
-                        except Exception:
-                            app = ""
-                            exe = ""
-                        results[pid] = {"pid": pid, "appName": app, "exe": exe, "sample": sample, "source": "handle"}
-                        stats["matched"] += 1
-                finally:
-                    if dup:
-                        CloseHandle(dup)
+                if not name.startswith(device_prefix):
+                    stats["prefix_mismatch"] += 1
+                    continue
+                rel = name[len(device_prefix):]
+                sample = f"{drive_root[0].upper()}:\\{rel}" if rel else f"{drive_root[0].upper()}:\\"
+                if pid not in results:
+                    try:
+                        p = psutil.Process(pid)
+                        app = p.name() or ""
+                        exe = p.exe() or ""
+                    except Exception:
+                        app = ""
+                        exe = ""
+                    results[pid] = {"pid": pid, "appName": app, "exe": exe, "sample": sample, "source": "handle"}
+                    stats["matched"] += 1
             finally:
-                CloseHandle(hProc)
+                if dup:
+                    CloseHandle(dup)
+        stats["proc_cache_size"] = len(proc_handle_cache)
+        stats["duration_sec"] = round(time.time() - start_ts, 3)
         if progress:
             progress(stats["total_iterated"], count, stats["matched"])
+        if stats.get("canceled"):
+            close_cache()
+            return (list(results.values()), stats)
+        close_cache()
         return (list(results.values()), stats)
     else:
         stats["fatal_error"] = "extended_query_failed"
@@ -234,6 +273,8 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, i
     stats["mode"] = "fallback"
     fb_buf, fb_size = _safe_nt_query_system(0x10)  # SystemHandleInformation
     if not (fb_buf and fb_size):
+        stats["duration_sec"] = round(time.time() - start_ts, 3)
+        close_cache()
         return (list(results.values()), stats)
     header_fb = SYSTEM_HANDLE_INFORMATION_FALLBACK.from_buffer_copy(fb_buf)
     fb_count = header_fb.NumberOfHandles
@@ -257,47 +298,57 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, i
         except Exception:
             break
         stats["total_iterated"] += 1
-        if (stats["total_iterated"] - 1) % 1024 == 0 and progress:
-            progress(stats["total_iterated"], fb_count, stats["matched"])
+        if (stats["total_iterated"] - 1) % 256 == 0:
+            if progress:
+                progress(stats["total_iterated"], fb_count, stats["matched"])
+            ctypes.windll.kernel32.Sleep(0)
         pid = int(entry.UniqueProcessId)
+        stats["last_pid"] = pid
         if pid == 0:
             continue
-        hProc = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if proc_fail_streak.get(pid, 0) >= FAIL_SKIP_THRESHOLD:
+            continue
+        hProc = get_process_handle(pid)
         if not hProc:
             stats["open_process_fail"] += 1
             continue
+        dup = wintypes.HANDLE()
+        if not DuplicateHandle(hProc, wintypes.HANDLE(int(entry.HandleValue)), kernel32.GetCurrentProcess(), ctypes.byref(dup), 0, False, DUPLICATE_SAME_ACCESS):
+            stats["duplicate_fail"] += 1
+            proc_fail_streak[pid] = proc_fail_streak.get(pid, 0) + 1
+            continue
         try:
-            dup = wintypes.HANDLE()
-            if not DuplicateHandle(hProc, wintypes.HANDLE(int(entry.HandleValue)), kernel32.GetCurrentProcess(), ctypes.byref(dup), 0, False, DUPLICATE_SAME_ACCESS):
-                stats["duplicate_fail"] += 1
+            name = _get_object_name(dup)
+            if not name:
+                stats["name_query_fail"] += 1
+                proc_fail_streak[pid] = proc_fail_streak.get(pid, 0) + 1
                 continue
-            try:
-                name = _get_object_name(dup)
-                if not name:
-                    stats["name_query_fail"] += 1
-                    continue
-                if not name.startswith(device_prefix):
-                    stats["prefix_mismatch"] += 1
-                    continue
-                rel = name[len(device_prefix):]
-                sample = f"{drive_root[0].upper()}:\\{rel}" if rel else f"{drive_root[0].upper()}:\\"
-                if pid not in results:
-                    try:
-                        p = psutil.Process(pid)
-                        app = p.name() or ""
-                        exe = p.exe() or ""
-                    except Exception:
-                        app = ""
-                        exe = ""
-                    results[pid] = {"pid": pid, "appName": app, "exe": exe, "sample": sample, "source": "handle"}
-                    stats["matched"] += 1
-            finally:
-                if dup:
-                    CloseHandle(dup)
+            if not name.startswith(device_prefix):
+                stats["prefix_mismatch"] += 1
+                continue
+            rel = name[len(device_prefix):]
+            sample = f"{drive_root[0].upper()}:\\{rel}" if rel else f"{drive_root[0].upper()}:\\"
+            if pid not in results:
+                try:
+                    p = psutil.Process(pid)
+                    app = p.name() or ""
+                    exe = p.exe() or ""
+                except Exception:
+                    app = ""
+                    exe = ""
+                results[pid] = {"pid": pid, "appName": app, "exe": exe, "sample": sample, "source": "handle"}
+                stats["matched"] += 1
         finally:
-            CloseHandle(hProc)
+            if dup:
+                CloseHandle(dup)
     if progress:
         progress(stats["total_iterated"], fb_count, stats["matched"])
+    stats["proc_cache_size"] = len(proc_handle_cache)
+    stats["duration_sec"] = round(time.time() - start_ts, 3)
+    if stats.get("canceled"):
+        close_cache()
+        return (list(results.values()), stats)
+    close_cache()
     return (list(results.values()), stats)
 
 # ========== 合并快速扫描结果 ==========
