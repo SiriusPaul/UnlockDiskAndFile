@@ -35,14 +35,16 @@ class ScanThread(QThread):
 class DeepScanThread(QThread):
     finished = Signal(list)
     failed = Signal(str)
-    progress = Signal(int, int)  # current, total (保持双参数，对第三个 matched 忽略)
+    progress = Signal(int, int)  # current, total
 
-    def __init__(self, drive_root: str, max_handles: int | None = None):
+    def __init__(self, drive_root: str, max_handles: int | None = None, timeout_sec: int = 0, log_enabled: bool = False):
         super().__init__()
         self.drive_root = drive_root
         self._stop = False
         self._max_handles = max_handles
-        self.stats: dict | None = None  # 保存统计信息
+        self._timeout = timeout_sec
+        self._log_enabled = log_enabled
+        self.stats: dict | None = None
 
     def stop(self):
         self._stop = True
@@ -50,7 +52,7 @@ class DeepScanThread(QThread):
     def run(self):
         try:
             quick = scan_drive_root(self.drive_root)
-            def prog(cur, total, matched):  # 适配 3 参数，忽略 matched
+            def prog(cur, total, matched):
                 self.progress.emit(cur, total)
             def stop_flag():
                 return self._stop
@@ -59,10 +61,11 @@ class DeepScanThread(QThread):
                 quick,
                 progress=prog,
                 stop_flag=stop_flag,
-                max_handles=self._max_handles
+                max_handles=self._max_handles,
+                timeout_sec=self._timeout,
+                log_enabled=self._log_enabled,
             )
             self.stats = stats
-            # 无论是否取消都 emit，便于主线程恢复 UI
             self.finished.emit(merged)
         except Exception as e:
             self.failed.emit(str(e))
@@ -77,6 +80,8 @@ class MainWindow(QWidget):
         # 配置与状态
         self._config = load_config()
         self._max_handles_limit = int(self._config.get("max_handles", 200000))
+        self._deep_timeout = int(self._config.get("deep_timeout_sec", 0))
+        self._deep_log_enabled = bool(self._config.get("deep_log_enabled", False))
         self._whitelist = {str(x).lower() for x in (self._config.get("whitelist") or [])}
         self._all_rows: list[dict] = []  # 原始结果
 
@@ -384,7 +389,12 @@ class MainWindow(QWidget):
         self.stats_detail.setText("")
         self.set_busy(True, "")
         self.btn_cancel.setVisible(True)
-        self._deep_thread = DeepScanThread(root, max_handles=self._max_handles_limit if self._max_handles_limit else None)
+        self._deep_thread = DeepScanThread(
+            root,
+            max_handles=self._max_handles_limit if self._max_handles_limit else None,
+            timeout_sec=self._deep_timeout,
+            log_enabled=self._deep_log_enabled,
+        )
         self._deep_thread.progress.connect(self._on_deep_progress)
         self._deep_thread.finished.connect(self._on_deep_ok)
         self._deep_thread.failed.connect(self._on_deep_err)
@@ -401,21 +411,23 @@ class MainWindow(QWidget):
     def _on_deep_ok(self, rows):
         stats = getattr(self._deep_thread, 'stats', None)
         canceled = bool(stats and stats.get('canceled'))
-        # 若已取消，避免刷新大表造成“卡住”体验，仅展示已有匹配数量摘要
-        if not canceled:
+        timeout = bool(stats and stats.get('timeout'))
+        if not canceled and not timeout:
             self.show_results(rows)
         if stats:
-            base = f"深度扫描{'已取消' if canceled else '完成'} (限制 {self._max_handles_limit if self._max_handles_limit else '无限制'} 句柄)"
+            base_state = '已取消' if canceled else ('超时' if timeout else '完成')
+            base = f"深度扫描{base_state} (限制 {self._max_handles_limit if self._max_handles_limit else '无限制'} 句柄)"
             extra = f" | 匹配 {stats.get('matched',0)} / 迭代 {stats.get('total_iterated',0)}"
             self.status_label.setText(base + extra)
-            # 详细统计
             detail = (
                 f"open_process_fail={stats.get('open_process_fail',0)}  "
                 f"duplicate_fail={stats.get('duplicate_fail',0)}  "
                 f"name_query_fail={stats.get('name_query_fail',0)}  "
                 f"prefix_mismatch={stats.get('prefix_mismatch',0)}  "
                 f"mode={stats.get('mode','')}  "
-                f"fatal_error={stats.get('fatal_error','') or 'None'}"
+                f"fatal_error={stats.get('fatal_error','') or 'None'}  "
+                f"cache_hit={stats.get('proc_cache_hit',0)}  cache_size={stats.get('proc_cache_size',0)}  "
+                f"duration={stats.get('duration_sec','')}s  last_pid={stats.get('last_pid','')}  timeout={stats.get('timeout', False)}"
             )
             self.stats_detail.setText(detail)
         else:
@@ -441,18 +453,30 @@ class MainWindow(QWidget):
             QMessageBox.information(self, "提示", "快速扫描无法即时取消，将尽快结束。")
 
     def on_open_settings(self):
-        dlg = SettingsDialog(self, max_handles=self._max_handles_limit, whitelist=sorted(self._whitelist))
+        dlg = SettingsDialog(
+            self,
+            max_handles=self._max_handles_limit,
+            whitelist=sorted(self._whitelist),
+            deep_timeout=self._deep_timeout,
+            deep_log_enabled=self._deep_log_enabled,
+        )
         if dlg.exec() == SettingsDialog.Accepted:
             self._max_handles_limit = dlg.max_handles()
+            self._deep_timeout = dlg.deep_timeout()
+            self._deep_log_enabled = dlg.deep_log_enabled()
             wl = [w.strip() for w in dlg.whitelist() if w and w.strip()]
             self._whitelist = {w.lower() for w in wl}
             cfg = dict(self._config)
             cfg["max_handles"] = int(self._max_handles_limit)
             cfg["whitelist"] = sorted(self._whitelist)
+            cfg["deep_timeout_sec"] = int(self._deep_timeout)
+            cfg["deep_log_enabled"] = bool(self._deep_log_enabled)
             save_config(cfg)
             self._config = cfg
             self.refresh_filtered()
-            self.status_label.setText(f"设置已更新。最大句柄限制: {self._max_handles_limit if self._max_handles_limit else '不限制'}  | 白名单数量: {len(self._whitelist)}")
+            self.status_label.setText(
+                f"设置已更新。句柄限制: {self._max_handles_limit if self._max_handles_limit else '不限制'} | 白名单: {len(self._whitelist)} | 超时: {self._deep_timeout or '不限'}s | 日志: {'开' if self._deep_log_enabled else '关'}"
+            )
 
     def on_show_whitelist(self):
         # 简单只读列表窗口

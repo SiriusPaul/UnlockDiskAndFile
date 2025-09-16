@@ -5,6 +5,7 @@ import psutil
 from typing import Callable, Dict, List, Optional, Tuple
 from .privileges import enable_debug_privilege
 import time
+import os
 
 # ========== NTDLL / Kernel32 基础 ==========
 ntdll = ctypes.WinDLL('ntdll', use_last_error=True)
@@ -147,7 +148,7 @@ def _get_object_name(handle: wintypes.HANDLE) -> Optional[str]:
 
 # ========== 核心扫描 ==========
 
-def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, int], None]] = None, stop_flag: Optional[Callable[[], bool]] = None, max_handles: int | None = None) -> tuple[List[Dict], Dict]:
+def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, int], None]] = None, stop_flag: Optional[Callable[[], bool]] = None, max_handles: int | None = None, timeout_sec: int = 0, log_enabled: bool = False, log_path: str | None = None) -> tuple[List[Dict], Dict]:
     enable_debug_privilege()
     device_prefix = _device_prefix_for_drive(drive_root)
     if not device_prefix:
@@ -156,11 +157,40 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, i
         device_prefix += '\\'
 
     start_ts = time.time()
-    stats = {"total_iterated": 0, "matched": 0, "open_process_fail": 0, "duplicate_fail": 0, "name_query_fail": 0, "prefix_mismatch": 0, "canceled": False, "fatal_error": None, "mode": "extended", "duration_sec": 0.0, "last_pid": None, "proc_cache_size": 0, "proc_cache_hit": 0}
+    stats = {"total_iterated": 0, "matched": 0, "open_process_fail": 0, "duplicate_fail": 0, "name_query_fail": 0, "prefix_mismatch": 0, "canceled": False, "fatal_error": None, "mode": "extended", "duration_sec": 0.0, "last_pid": None, "proc_cache_size": 0, "proc_cache_hit": 0, "timeout": False}
     results: Dict[int, Dict] = {}
     proc_handle_cache: dict[int, wintypes.HANDLE] = {}
-    proc_fail_streak: dict[int, int] = {}  # 连续失败统计（Duplicate / name 查询失败）
-    FAIL_SKIP_THRESHOLD = 8  # 单进程连续失败句柄数阈值
+    proc_fail_streak: dict[int, int] = {}
+    FAIL_SKIP_THRESHOLD = 8
+
+    # 日志
+    log_f = None
+    if log_enabled:
+        try:
+            if not log_path:
+                base = os.path.dirname(os.path.dirname(__file__))  # app/ 目录
+                log_path = os.path.join(base, 'deep_scan.log')
+            log_f = open(log_path, 'a', encoding='utf-8', buffering=1)
+            log_f.write(f"\n==== DeepScan Start drive={drive_root} time={time.strftime('%Y-%m-%d %H:%M:%S')} max_handles={max_handles or 0} timeout={timeout_sec}\n")
+        except Exception:
+            log_f = None
+
+    def log(msg: str):
+        if log_f:
+            try:
+                log_f.write(msg + '\n')
+            except Exception:
+                pass
+
+    def close_log(summary: bool = True):
+        if log_f:
+            try:
+                if summary:
+                    log_f.write(f"Summary iter={stats['total_iterated']} matched={stats['matched']} canceled={stats['canceled']} timeout={stats['timeout']} duration={stats['duration_sec']}s fatal={stats['fatal_error']}\n")
+                log_f.flush()
+                log_f.close()
+            except Exception:
+                pass
 
     def close_cache():
         for h in proc_handle_cache.values():
@@ -172,7 +202,12 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, i
         proc_handle_cache.clear()
 
     def should_stop() -> bool:
-        return stop_flag() if stop_flag else False
+        if stop_flag and stop_flag():
+            return True
+        if timeout_sec and (time.time() - start_ts) >= timeout_sec:
+            stats['timeout'] = True
+            return True
+        return False
 
     def get_process_handle(pid: int):
         h = proc_handle_cache.get(pid)
@@ -182,7 +217,6 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, i
         hProc = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if hProc:
             proc_handle_cache[pid] = hProc
-            # 简单容量控制
             if len(proc_handle_cache) > 1024:
                 close_cache()
         return hProc
@@ -215,13 +249,12 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, i
             if (stats["total_iterated"] - 1) % 256 == 0:
                 if progress:
                     progress(stats["total_iterated"], count, stats["matched"])
-                # 让出时间片
                 ctypes.windll.kernel32.Sleep(0)
+                log(f"iter={stats['total_iterated']} matched={stats['matched']} pid={stats['last_pid']} cache_hit={stats['proc_cache_hit']}")
             pid = int(entry.UniqueProcessId & 0xFFFFFFFF)
             stats["last_pid"] = pid
             if pid == 0:
                 continue
-            # 如果该进程已经持续失败过多，直接跳过剩余句柄
             if proc_fail_streak.get(pid, 0) >= FAIL_SKIP_THRESHOLD:
                 continue
             hProc = get_process_handle(pid)
@@ -254,6 +287,7 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, i
                         exe = ""
                     results[pid] = {"pid": pid, "appName": app, "exe": exe, "sample": sample, "source": "handle"}
                     stats["matched"] += 1
+                    log(f"MATCH pid={pid} sample={sample}")
             finally:
                 if dup:
                     CloseHandle(dup)
@@ -262,9 +296,9 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, i
         if progress:
             progress(stats["total_iterated"], count, stats["matched"])
         if stats.get("canceled"):
-            close_cache()
+            close_cache(); close_log()
             return (list(results.values()), stats)
-        close_cache()
+        close_cache(); close_log()
         return (list(results.values()), stats)
     else:
         stats["fatal_error"] = "extended_query_failed"
@@ -274,7 +308,7 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, i
     fb_buf, fb_size = _safe_nt_query_system(0x10)  # SystemHandleInformation
     if not (fb_buf and fb_size):
         stats["duration_sec"] = round(time.time() - start_ts, 3)
-        close_cache()
+        close_cache(); close_log()
         return (list(results.values()), stats)
     header_fb = SYSTEM_HANDLE_INFORMATION_FALLBACK.from_buffer_copy(fb_buf)
     fb_count = header_fb.NumberOfHandles
@@ -302,6 +336,7 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, i
             if progress:
                 progress(stats["total_iterated"], fb_count, stats["matched"])
             ctypes.windll.kernel32.Sleep(0)
+            log(f"[FB] iter={stats['total_iterated']} matched={stats['matched']} pid={stats['last_pid']}")
         pid = int(entry.UniqueProcessId)
         stats["last_pid"] = pid
         if pid == 0:
@@ -338,23 +373,24 @@ def scan_drive_handles(drive_root: str, progress: Optional[Callable[[int, int, i
                     exe = ""
                 results[pid] = {"pid": pid, "appName": app, "exe": exe, "sample": sample, "source": "handle"}
                 stats["matched"] += 1
+                log(f"[FB] MATCH pid={pid} sample={sample}")
         finally:
             if dup:
                 CloseHandle(dup)
-    if progress:
-        progress(stats["total_iterated"], fb_count, stats["matched"])
     stats["proc_cache_size"] = len(proc_handle_cache)
     stats["duration_sec"] = round(time.time() - start_ts, 3)
+    if progress:
+        progress(stats["total_iterated"], fb_count, stats["matched"])
     if stats.get("canceled"):
-        close_cache()
+        close_cache(); close_log()
         return (list(results.values()), stats)
-    close_cache()
+    close_cache(); close_log()
     return (list(results.values()), stats)
 
 # ========== 合并快速扫描结果 ==========
 
-def deep_scan_merge(drive_root: str, quick_items: List[Dict], progress: Optional[Callable[[int, int, int], None]] = None, stop_flag: Optional[Callable[[], bool]] = None, max_handles: int | None = None) -> tuple[List[Dict], Dict]:
-    handle_items, stats = scan_drive_handles(drive_root, progress=progress, stop_flag=stop_flag, max_handles=max_handles)
+def deep_scan_merge(drive_root: str, quick_items: List[Dict], progress: Optional[Callable[[int, int, int], None]] = None, stop_flag: Optional[Callable[[], bool]] = None, max_handles: int | None = None, timeout_sec: int = 0, log_enabled: bool = False) -> tuple[List[Dict], Dict]:
+    handle_items, stats = scan_drive_handles(drive_root, progress=progress, stop_flag=stop_flag, max_handles=max_handles, timeout_sec=timeout_sec, log_enabled=log_enabled)
     by_pid: Dict[int, Dict] = {}
     for item in quick_items:
         cp = dict(item)
